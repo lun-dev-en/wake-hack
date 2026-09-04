@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import type { ComponentProps } from 'react';
-import type { ViewStyle } from 'react-native';
+import type { StyleProp, ViewStyle } from 'react-native';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/common/app-text';
@@ -23,6 +23,9 @@ type AppButtonProps = {
   compact?: boolean;
   testID?: string;
   buttonColor?: ViewStyle['backgroundColor'];
+  legacy?: boolean;
+  style?: StyleProp<ViewStyle>;
+  contentColor?: string;
 };
 
 function getTextTone(variant: ButtonVariant): 'light' | 'lightMuted' | 'dark' | 'accent' {
@@ -41,16 +44,22 @@ export function AppButton({
   compact = false,
   testID,
   buttonColor,
+  legacy = false,
+  style,
+  contentColor,
 }: AppButtonProps) {
-  const textTone = getTextTone(variant);
+  const textTone = !legacy && variant === 'primary' ? 'dark' : getTextTone(variant);
   const iconColor =
-    textTone === 'light'
-      ? colors.textInverse
-      : textTone === 'lightMuted'
-        ? colors.textInverseSecondary
-        : textTone === 'accent'
-          ? colors.indigo
-          : colors.text;
+    contentColor ??
+    (legacy && textTone === 'accent'
+      ? '#4D628B'
+      : textTone === 'light'
+        ? colors.textInverse
+        : textTone === 'lightMuted'
+          ? colors.textInverseSecondary
+          : textTone === 'accent'
+            ? colors.indigo
+            : colors.text);
 
   return (
     <Pressable
@@ -68,6 +77,10 @@ export function AppButton({
         variant === 'textOnDark' && styles.text,
         variant === 'warm' && styles.warm,
         variant === 'inverted' && styles.inverted,
+        legacy && variant === 'primary' && styles.legacyPrimary,
+        legacy && variant === 'secondary' && styles.legacySecondary,
+        legacy && variant === 'warm' && styles.legacyWarm,
+        style,
         disabled && styles.disabled,
         pressed && !disabled && styles.pressed,
         buttonColor ? { backgroundColor: buttonColor } : null,
@@ -77,7 +90,11 @@ export function AppButton({
           adjustsFontSizeToFit
           minimumFontScale={0.85}
           numberOfLines={1}
-          style={styles.label}
+          style={[
+            styles.label,
+            legacy && textTone === 'accent' && styles.legacyAccentLabel,
+            contentColor ? { color: contentColor } : null,
+          ]}
           tone={textTone}
           variant="bodyMedium">
           {label}
@@ -113,7 +130,9 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   primary: {
-    backgroundColor: colors.indigo,
+    borderWidth: 1,
+    borderColor: '#D59A9C',
+    backgroundColor: '#F3C4C5',
   },
   secondary: {
     borderWidth: 1,
@@ -135,5 +154,19 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.78,
+  },
+  legacyPrimary: {
+    borderWidth: 0,
+    backgroundColor: '#4D628B',
+  },
+  legacySecondary: {
+    borderColor: '#4D628B',
+  },
+  legacyWarm: {
+    borderWidth: 0,
+    backgroundColor: '#D59B45',
+  },
+  legacyAccentLabel: {
+    color: '#4D628B',
   },
 });

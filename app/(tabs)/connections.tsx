@@ -1,28 +1,36 @@
 import { Ionicons } from '@expo/vector-icons';
+import { Image } from 'expo-image';
 import { Redirect, router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   NativeScrollEvent,
   NativeSyntheticEvent,
   Pressable,
   ScrollView,
+  StyleProp,
   StyleSheet,
+  TextStyle,
   useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AppText } from '@/components/common/app-text';
-import { fontFamilyName } from '@/constants/theme';
+import { NotebookWallpaper } from '@/components/common/notebook-wallpaper';
+import { wakeStyleOptions, type WakeStyleOption } from '@/constants/community-voice';
+import { fontFamilyName, paperColors, shadows } from '@/constants/theme';
 import { useTapLock } from '@/hooks/use-tap-lock';
+import { isSupabaseUuid } from '@/lib/identifiers';
 import { rankMorningRequests } from '@/services/matching-service';
 import type { MorningRequestMatch } from '@/services/matching-service';
 import { morningRequestService } from '@/services/morning-request-service';
 import { profileService } from '@/services/profile-service';
+import { voiceService } from '@/services/voice-service';
 import { useAppStore } from '@/store/use-app-store';
-import type { UserProfile } from '@/types';
+import type { UserProfile, VoiceStyle } from '@/types';
 
 type TimelineMode = 'personal' | 'community';
 
@@ -30,39 +38,207 @@ type RequestCandidate = MorningRequestMatch & {
   user: UserProfile;
 };
 
+type DeliveryStatusItem = {
+  voiceId: string;
+  recipient: UserProfile;
+  alarmReceivedAt: string | null;
+};
+
 function isUserProfile(profile: UserProfile | null): profile is UserProfile {
   return profile !== null;
 }
 
-const communityDemo = [
-  {
-    id: '1',
-    name: 'Takuma',
-    text: '今日もぼちぼちいこう〜',
-    likes: 128,
-  },
-  {
-    id: '2',
-    name: 'Haruka',
-    text: '朝から頑張るみんな、おはよう！',
-    likes: 84,
-  },
-];
+// cassette 画像比率(1080x800)から算出したカード1件分の高さの目安
+const CASSETTE_ASPECT_RATIO = 1080 / 800;
+
+// 希望する声のスタイルに合わせてカセットの色を出し分ける
+const CASSETTE_IMAGE_BY_VOICE_STYLE: Record<VoiceStyle, number> = {
+  そっと優しく: require('../../assets/images/cassette-icon-lightblue.png'),
+  明るく元気に: require('../../assets/images/cassette-icon-lightgreen.png'),
+  渇を入れて: require('../../assets/images/cassette-icon-red.png'),
+  面白く愉快に: require('../../assets/images/cassette-icon-yellow.png'),
+};
+const CASSETTE_MARGIN_BOTTOM = 1;
+const PAGE_CONTENT_HORIZONTAL_PADDING = 24;
+// カセットだけページ余白より少しはみ出させて大きく見せるための量
+const CASSETTE_HORIZONTAL_BLEED = 12;
+const PAGE_CONTENT_BASE_BOTTOM_PADDING = 120;
+const CASSETTE_MIN_SCALE = 0.7;
+const CASSETTE_MIN_OPACITY = 0.4;
+// 焦点からこの割合(0〜1)までは等倍/不透明度を保ち、そこから先で端に向けて縮小・かすませる
+const CASSETTE_SCALE_PLATEAU_RATIO = 0.3;
+const CASSETTE_OPACITY_PLATEAU_RATIO = 0.6;
+
+function VoiceOptionsPanel({ options }: { options: readonly WakeStyleOption[] }) {
+  const anim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(anim, {
+      toValue: 1,
+      duration: 260,
+      useNativeDriver: true,
+    }).start();
+  }, [anim]);
+
+  return (
+    <Animated.View
+      style={[
+        styles.voiceOptionsPanel,
+        {
+          opacity: anim,
+          transform: [
+            {
+              translateY: anim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [-16, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      {options.map((option) => (
+        <Pressable
+          key={option.id}
+          style={({ pressed }) => [
+            styles.voiceOptionButton,
+            pressed && styles.pressed,
+          ]}
+          onPress={() =>
+            router.push({
+              pathname: '/community-voice/create',
+              params: { wakeStyle: option.id },
+            })
+          }
+        >
+          <View style={styles.voiceOptionCopy}>
+            <AppText style={styles.voiceOptionText}>{option.label}</AppText>
+            <AppText style={styles.voiceOptionDescription}>
+              {option.description}
+            </AppText>
+          </View>
+
+          <Ionicons name="chevron-forward" size={18} color="#30463E" />
+        </Pressable>
+      ))}
+    </Animated.View>
+  );
+}
+
+const CURVED_LABEL_ARC_ANGLE = 30;
+const CURVED_LABEL_PERSPECTIVE = 300;
+
+// 実物のカセットの持ち手部分にある、円柱に巻き付くような湾曲した印字を再現する
+// (Y軸まわりに回転させることで、両端が奥へ回り込むように見せる)
+function CurvedLabel({ text, style }: { text: string; style?: StyleProp<TextStyle> }) {
+  const characters = Array.from(text);
+  const mid = (characters.length - 1) / 2;
+
+  return (
+    <View style={styles.curvedLabelRow}>
+      {characters.map((character, index) => {
+        const t = mid === 0 ? 0 : (index - mid) / mid;
+        const rotateY = `${t * CURVED_LABEL_ARC_ANGLE}deg`;
+
+        return (
+          <AppText
+            key={`${character}-${index}`}
+            style={[
+              style,
+              { transform: [{ perspective: CURVED_LABEL_PERSPECTIVE }, { rotateY }] },
+            ]}
+          >
+            {character}
+          </AppText>
+        );
+      })}
+    </View>
+  );
+}
 
 export default function ConnectionsScreen() {
   const currentUser = useAppStore((state) => state.currentUser);
   const currentMorningRequest = useAppStore((state) => state.currentMorningRequest);
-  const currentGiveReceiverIds = useAppStore((state) => state.currentGiveReceiverIds);
   const replaceMorningRequest = useAppStore((state) => state.replaceMorningRequest);
-  const { width } = useWindowDimensions();
+  const givenVoiceMessages = useAppStore((state) => state.givenVoiceMessages);
+  const { width, height } = useWindowDimensions();
 
   const horizontalRef = useRef<ScrollView>(null);
+  const personalScrollViewRef = useRef<ScrollView>(null);
   const runOnce = useTapLock();
 
+  const personalScrollY = useRef(new Animated.Value(0)).current;
+  const [personalViewportTop, setPersonalViewportTop] = useState(0);
+  const [personalViewportHeight, setPersonalViewportHeight] = useState(0);
+
+  const cassetteWidth =
+    width - (PAGE_CONTENT_HORIZONTAL_PADDING - CASSETTE_HORIZONTAL_BLEED) * 2;
+  const cassetteHeight = cassetteWidth / CASSETTE_ASPECT_RATIO;
+  const cassetteItemHeight = cassetteHeight + CASSETTE_MARGIN_BOTTOM;
+
+  // ヘッダー・タブの下からタブバーの上までの表示領域ではなく、
+  // スマホの画面(ディスプレイ)全体の中央をズームの焦点にする
+  const screenCenterInViewport = height / 2 - personalViewportTop;
+
+  // 一番上のカセットが上端に引っかかって中央(最大ズーム)まで来られない問題を防ぐため、
+  // 1枚目が初期表示のまま画面中央に来るよう上部余白を確保する
+  const personalContentTopPadding = Math.max(
+    0,
+    screenCenterInViewport - cassetteHeight / 2
+  );
+  // 同様に、一番下のカセットも中央まで来られるよう下部余白を確保する
+  const personalContentBottomPadding =
+    PAGE_CONTENT_BASE_BOTTOM_PADDING +
+    Math.max(
+      0,
+      personalViewportHeight - cassetteItemHeight - personalContentTopPadding
+    );
+
+  function getCassetteFocusInputRange(index: number) {
+    const cardCenter =
+      personalContentTopPadding + index * cassetteItemHeight + cassetteHeight / 2;
+    const focusScrollY = cardCenter - screenCenterInViewport;
+
+    return [
+      focusScrollY - cassetteItemHeight,
+      focusScrollY,
+      focusScrollY + cassetteItemHeight,
+    ];
+  }
+
+  function getCassettePlateauInputRange(index: number, plateauRatio: number) {
+    const [rangeStart, focusScrollY, rangeEnd] = getCassetteFocusInputRange(index);
+    const plateauBefore =
+      focusScrollY - (focusScrollY - rangeStart) * plateauRatio;
+    const plateauAfter =
+      focusScrollY + (rangeEnd - focusScrollY) * plateauRatio;
+
+    return [rangeStart, plateauBefore, plateauAfter, rangeEnd];
+  }
+
+  function getCassetteScale(index: number) {
+    return personalScrollY.interpolate({
+      inputRange: getCassettePlateauInputRange(index, CASSETTE_SCALE_PLATEAU_RATIO),
+      outputRange: [CASSETTE_MIN_SCALE, 1, 1, CASSETTE_MIN_SCALE],
+      extrapolate: 'clamp',
+    });
+  }
+
+  function getCassetteOpacity(index: number) {
+    return personalScrollY.interpolate({
+      inputRange: getCassettePlateauInputRange(index, CASSETTE_OPACITY_PLATEAU_RATIO),
+      outputRange: [CASSETTE_MIN_OPACITY, 1, 1, CASSETTE_MIN_OPACITY],
+      extrapolate: 'clamp',
+    });
+  }
+
   const [mode, setMode] = useState<TimelineMode>('personal');
+  const [showVoiceOptions, setShowVoiceOptions] = useState(false);
   const [candidates, setCandidates] = useState<RequestCandidate[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [deliveryItems, setDeliveryItems] = useState<DeliveryStatusItem[]>([]);
 
   const loadCandidates = useCallback(async () => {
     if (!currentUser || !currentMorningRequest) {
@@ -86,7 +262,11 @@ export default function ConnectionsScreen() {
         remoteCurrentRequest.id
       );
       const requests = availableRequests.filter(
-        (request) => !currentGiveReceiverIds.includes(request.userId)
+        (request) =>
+          request.voiceCount === 0 &&
+          !givenVoiceMessages.some(
+            (voice) => voice.morningRequestId === request.id
+          )
       );
       const profiles = (
         await Promise.all(requests.map((request) => profileService.getProfile(request.userId)))
@@ -104,11 +284,55 @@ export default function ConnectionsScreen() {
     } finally {
       setIsLoading(false);
     }
-  }, [currentGiveReceiverIds, currentMorningRequest, currentUser, replaceMorningRequest]);
+  }, [currentMorningRequest, currentUser, givenVoiceMessages, replaceMorningRequest]);
 
   useEffect(() => {
     void loadCandidates();
   }, [loadCandidates]);
+
+  const loadDeliveryStatuses = useCallback(async () => {
+    if (!currentUser) {
+      setDeliveryItems([]);
+      return;
+    }
+
+    const sentVoices = givenVoiceMessages
+      .filter(
+        (voice) =>
+          voice.type === 'personal' &&
+          voice.senderId === currentUser.id &&
+          !!voice.receiverId &&
+          isSupabaseUuid(voice.id)
+      )
+      .slice(-3)
+      .reverse();
+
+    const items = await Promise.all(
+      sentVoices.map(async (voice): Promise<DeliveryStatusItem | null> => {
+        const recipient = await profileService.getProfile(voice.receiverId!);
+        let alarmReceivedAt = voice.alarmReceivedAt ?? null;
+        try {
+          alarmReceivedAt = await voiceService.getAlarmReceivedAt(voice.id);
+        } catch {
+          // A missing receipt migration or a temporary network failure means
+          // the last known state remains "waiting".
+        }
+        return recipient
+          ? { voiceId: voice.id, recipient, alarmReceivedAt }
+          : null;
+      })
+    );
+    setDeliveryItems(
+      items.filter((item): item is DeliveryStatusItem => item !== null)
+    );
+  }, [currentUser, givenVoiceMessages]);
+
+  useEffect(() => {
+    void loadDeliveryStatuses().catch(() => {
+      // The delivery receipt migration may not be installed yet or the device
+      // may be offline. The timeline remains usable in either case.
+    });
+  }, [loadDeliveryStatuses]);
 
   if (!currentUser) {
     return <Redirect href="/onboarding" />;
@@ -134,58 +358,73 @@ export default function ConnectionsScreen() {
     setMode(page === 0 ? 'personal' : 'community');
   }
 
+  async function handleRefresh() {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await Promise.all([
+        loadCandidates(),
+        loadDeliveryStatuses().catch(() => undefined),
+      ]);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="dark" />
 
-      {/* ノート背景 */}
-      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        {Array.from({ length: 35 }).map((_, index) => (
-          <View
-            key={index}
-            style={[
-              styles.paperLine,
-              {
-                top: 28 + index * 32,
-              },
+      <NotebookWallpaper />
+
+      <View style={styles.topCard}>
+        <View pointerEvents="none" style={styles.topTape} />
+
+        {/* ヘッダー */}
+        <View style={styles.header}>
+          <View style={styles.headerCopy}>
+            <AppText style={styles.title}>起こす</AppText>
+            <View pointerEvents="none" style={styles.titleUnderline} />
+            <AppText style={styles.subtitle}>
+              声を届けると、朝は別の誰かの声が届きます。
+            </AppText>
+          </View>
+          <Pressable
+            accessibilityLabel="起こす画面を更新"
+            accessibilityRole="button"
+            disabled={isRefreshing}
+            hitSlop={8}
+            onPress={() => void handleRefresh()}
+            style={({ pressed }) => [
+              styles.refreshButton,
+              pressed && styles.pressed,
             ]}
-          />
-        ))}
-
-        <View style={styles.marginLine} />
-      </View>
-
-      {/* ヘッダー */}
-      <View style={styles.header}>
-        <View>
-          <AppText style={styles.title}>起こす</AppText>
-          <AppText style={styles.subtitle}>
-            誰かの明日の朝に、声を届けよう。
-          </AppText>
+          >
+            {isRefreshing ? (
+              <ActivityIndicator color="#30463E" size="small" />
+            ) : (
+              <Ionicons color="#30463E" name="refresh" size={21} />
+            )}
+          </Pressable>
         </View>
 
-        <View style={styles.headerDoodle}>
-          <Ionicons
-            name="mic-outline"
-            size={27}
-            color="#30463E"
-          />
-        </View>
-      </View>
-
-      {/* Twitter風 上タブ */}
-      <View style={styles.modeTabs}>
-        <Pressable
-          onPress={() => moveTo('personal')}
-          style={styles.modeButton}
-        >
+        {/* 上タブ */}
+        <View style={styles.modeTabs}>
+          <Pressable
+            onPress={() => moveTo('personal')}
+            style={({ pressed }) => [
+              styles.modeButton,
+              mode === 'personal' && styles.modeButtonActive,
+              pressed && styles.pressed,
+            ]}
+          >
           <AppText
             style={[
               styles.modeText,
               mode === 'personal' && styles.modeTextActive,
             ]}
           >
-            個人を起こす
+            ひとりを起こす
           </AppText>
 
           {mode === 'personal' ? (
@@ -196,12 +435,17 @@ export default function ConnectionsScreen() {
               ]}
             />
           ) : null}
-        </Pressable>
+          </Pressable>
 
-        <Pressable
-          onPress={() => moveTo('community')}
-          style={styles.modeButton}
-        >
+          <Pressable
+            onPress={() => moveTo('community')}
+            style={({ pressed }) => [
+              styles.modeButton,
+              styles.modeButtonDivider,
+              mode === 'community' && styles.modeButtonActive,
+              pressed && styles.pressed,
+            ]}
+          >
           <View style={styles.communityLabelRow}>
             <AppText
               style={[
@@ -210,7 +454,7 @@ export default function ConnectionsScreen() {
                   styles.modeTextActive,
               ]}
             >
-              コミュニティ
+              みんなを起こす
             </AppText>
 
             <Ionicons
@@ -228,7 +472,8 @@ export default function ConnectionsScreen() {
               ]}
             />
           ) : null}
-        </Pressable>
+          </Pressable>
+        </View>
       </View>
 
       {/* 横スワイプ領域 */}
@@ -242,24 +487,36 @@ export default function ConnectionsScreen() {
       >
         {/* PERSONAL */}
         <View style={[styles.page, { width }]}>
-          <ScrollView
+          <Animated.ScrollView
+            ref={personalScrollViewRef}
+            onLayout={() => {
+              (
+                personalScrollViewRef.current as unknown as {
+                  measureInWindow: (
+                    callback: (x: number, y: number, w: number, h: number) => void
+                  ) => void;
+                } | null
+              )?.measureInWindow((_x, y, _w, h) => {
+                setPersonalViewportTop(y);
+                setPersonalViewportHeight(h);
+              });
+            }}
+            onScroll={Animated.event(
+              [{ nativeEvent: { contentOffset: { y: personalScrollY } } }],
+              { useNativeDriver: true }
+            )}
+            scrollEventThrottle={16}
             showsVerticalScrollIndicator={false}
-            contentContainerStyle={styles.pageContent}
           >
-            <View style={styles.personalIntro}>
-              <View style={styles.introTape} />
-
-              <AppText style={styles.introTitle}>
-                明日の朝を待っている人
-              </AppText>
-
-              <AppText style={styles.introText}>
-                予定や気持ちを見て、その人だけに
-                {'\n'}
-                10秒の声を届けます。
-              </AppText>
-            </View>
-
+            <View
+              style={[
+                styles.pageContent,
+                {
+                  paddingTop: personalContentTopPadding,
+                  paddingBottom: personalContentBottomPadding,
+                },
+              ]}
+            >
             {!currentMorningRequest ? (
               <View style={styles.stateCard}>
                 <AppText style={styles.stateTitle}>
@@ -332,130 +589,102 @@ export default function ConnectionsScreen() {
             {currentMorningRequest &&
               !isLoading &&
               !error &&
-              candidates.map(({ request, user, commonPoints }, index) => (
-                <View
+              candidates.map(({ request, user }, index) => (
+                <Pressable
+                  accessibilityLabel={`${user.nickname}さんを起こす`}
+                  accessibilityRole="button"
                   key={request.id}
-                  style={[
-                    styles.personCard,
-                    index % 2 === 0
-                      ? styles.cardRotateLeft
-                      : styles.cardRotateRight,
+                  onPress={() =>
+                    runOnce(() =>
+                      router.push({
+                        pathname: '/morning/request-detail',
+                        params: { requestId: request.id },
+                      })
+                    )
+                  }
+                  style={({ pressed }) => [
+                    styles.cassetteTouchable,
+                    pressed && styles.pressed,
                   ]}
                 >
-                  <View style={styles.cardTape} />
+                  <Animated.View
+                    style={[
+                      styles.cassette,
+                      {
+                        opacity: getCassetteOpacity(index),
+                        transform: [
+                          { rotate: index % 2 === 0 ? '-0.25deg' : '0.25deg' },
+                          { scale: getCassetteScale(index) },
+                        ],
+                      },
+                    ]}
+                  >
+                    <Image
+                      accessibilityIgnoresInvertColors
+                      contentFit="fill"
+                      source={CASSETTE_IMAGE_BY_VOICE_STYLE[request.preferredVoiceStyle]}
+                      style={StyleSheet.absoluteFill}
+                    />
 
-                  <View style={styles.personHeader}>
-                    <View style={styles.avatar}>
-                      <AppText style={styles.avatarText}>
-                        {user.nickname.charAt(0)}
-                      </AppText>
-                    </View>
-
-                    <View style={styles.personInfo}>
-                      <AppText style={styles.personName}>
+                    <View style={styles.cassetteNameOverlay}>
+                      <AppText
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.5}
+                        numberOfLines={1}
+                        style={styles.cassetteName}
+                      >
                         {user.nickname}
                       </AppText>
-
-                      <View style={styles.personMeta}>
-                        <AppText style={styles.personType}>
-                          {user.userType}
-                        </AppText>
-
-                        <View style={styles.dot} />
-
-                        <Ionicons
-                          name="alarm-outline"
-                          size={15}
-                          color="#687169"
-                        />
-
-                        <AppText style={styles.wakeTime}>
-                          {request.wakeAt}
-                        </AppText>
-                      </View>
                     </View>
-                  </View>
 
-                  <View style={styles.tomorrowNote}>
-                    <AppText style={styles.noteLabel}>
-                      明日のこと
-                    </AppText>
-
-                    <AppText style={styles.noteText}>
-                      「{request.schedules.join('・')}」
-                    </AppText>
-                  </View>
-
-                  {commonPoints.length > 0 ? (
-                    <View style={styles.commonPoints}>
-                      <AppText style={styles.noteLabel}>
-                        あなたとの共通点
-                      </AppText>
-
-                      <AppText style={styles.commonPointsText}>
-                        {commonPoints.join('・')}
-                      </AppText>
-                    </View>
-                  ) : null}
-
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.personalVoiceButton,
-                      pressed && styles.pressed,
-                    ]}
-                    onPress={() =>
-                      runOnce(() =>
-                        router.push({
-                          pathname: '/morning/request-detail',
-                          params: { requestId: request.id },
-                        })
-                      )
-                    }
-                  >
-                    <Ionicons
-                      name="mic"
-                      size={21}
-                      color="#30463E"
-                    />
-
-                    <View style={styles.voiceButtonCopy}>
-                      <AppText style={styles.voiceButtonText}>
-                        {user.nickname}さんを起こす
-                      </AppText>
-
-                      <AppText style={styles.voiceButtonSubtext}>
-                        この人だけに声を届ける
+                    <View style={styles.cassetteAttributeOverlay}>
+                      <View pointerEvents="none" style={styles.cassetteAttributeTape} />
+                      <AppText numberOfLines={1} style={styles.cassetteAttributeValue}>
+                        {user.userType}
                       </AppText>
                     </View>
 
-                    <Ionicons
-                      name="chevron-forward"
-                      size={21}
-                      color="#30463E"
-                    />
-                  </Pressable>
-                </View>
+                    <View style={styles.cassetteVoiceStyleOverlay}>
+                      <CurvedLabel
+                        style={styles.cassetteVoiceStyleValue}
+                        text={request.preferredVoiceStyle}
+                      />
+                    </View>
+                  </Animated.View>
+                </Pressable>
               ))}
 
-            {currentMorningRequest &&
-            !isLoading &&
-            !error &&
-            candidates.length > 0 ? (
-              <View style={styles.bottomMessage}>
-                <Ionicons
-                  name="heart-outline"
-                  size={18}
-                  color="#D98E87"
-                />
-
-                <AppText style={styles.bottomMessageText}>
-                  名前を呼んで、その人のための
-                  {'\n'}
-                  「おはよう」を届けよう。
+            {deliveryItems.length > 0 ? (
+              <View style={styles.deliverySection}>
+                <AppText style={styles.thanksTitle}>最近届けた声</AppText>
+                <AppText style={styles.thanksDescription}>
+                  相手のAlarmKitへ設定できたかを表示します。
                 </AppText>
+                <View style={styles.deliveryList}>
+                  {deliveryItems.map((item) => (
+                    <View key={item.voiceId} style={styles.deliveryRow}>
+                      <Ionicons
+                        color={item.alarmReceivedAt ? '#66835F' : '#9A765B'}
+                        name={
+                          item.alarmReceivedAt
+                            ? 'checkmark-circle'
+                            : 'time-outline'
+                        }
+                        size={20}
+                      />
+                      <AppText style={styles.deliveryText}>
+                        {item.alarmReceivedAt
+                          ? `${item.recipient.nickname}さんに届きました`
+                          : `${item.recipient.nickname}さんの受け取り待ち`}
+                      </AppText>
+                    </View>
+                  ))}
+                </View>
               </View>
             ) : null}
-          </ScrollView>
+
+            </View>
+          </Animated.ScrollView>
         </View>
 
         {/* COMMUNITY */}
@@ -488,10 +717,7 @@ export default function ConnectionsScreen() {
                   styles.communityRecordButton,
                   pressed && styles.pressed,
                 ]}
-                onPress={() => {
-                  // TODO:
-                  // コミュニティボイス録音画面へ遷移
-                }}
+                onPress={() => setShowVoiceOptions((prev) => !prev)}
               >
                 <Ionicons
                   name="mic"
@@ -503,13 +729,31 @@ export default function ConnectionsScreen() {
                   コミュニティボイスを録る
                 </AppText>
               </Pressable>
+
+              {showVoiceOptions ? (
+                <VoiceOptionsPanel options={wakeStyleOptions} />
+              ) : null}
             </View>
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => router.push('/community-voice/history')}
+              style={({ pressed }) => [
+                styles.communityHistoryButton,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Ionicons name="stats-chart-outline" size={18} color={paperColors.ink} />
+              <AppText style={styles.communityHistoryText}>
+                投稿履歴と実績を見る
+              </AppText>
+            </Pressable>
 
             <View style={styles.communityHint}>
               <Ionicons
                 name="heart"
                 size={17}
-                color="#E58F91"
+                color={paperColors.ink}
               />
 
               <AppText style={styles.communityHintText}>
@@ -518,77 +762,6 @@ export default function ConnectionsScreen() {
                 いいねがたくさん集まることも。
               </AppText>
             </View>
-
-            <View style={styles.communitySectionHeading}>
-              <AppText style={styles.communitySectionTitle}>
-                みんなの声
-              </AppText>
-
-              <View style={styles.pinkUnderline} />
-            </View>
-
-            {communityDemo.map((voice) => (
-              <View
-                key={voice.id}
-                style={styles.communityCard}
-              >
-                <View style={styles.communityUserRow}>
-                  <View style={styles.smallAvatar}>
-                    <AppText style={styles.smallAvatarText}>
-                      {voice.name.charAt(0)}
-                    </AppText>
-                  </View>
-
-                  <AppText style={styles.communityName}>
-                    {voice.name}
-                  </AppText>
-                </View>
-
-                <View style={styles.communityVoicePaper}>
-                  <Pressable style={styles.playButton}>
-                    <Ionicons
-                      name="play"
-                      size={19}
-                      color="#30463E"
-                    />
-                  </Pressable>
-
-                  <View style={styles.fakeWave}>
-                    {[18, 28, 13, 34, 23, 38, 16, 30, 21].map(
-                      (height, index) => (
-                        <View
-                          key={index}
-                          style={[
-                            styles.waveLine,
-                            { height },
-                          ]}
-                        />
-                      )
-                    )}
-                  </View>
-
-                  <AppText style={styles.voiceDuration}>
-                    0:10
-                  </AppText>
-                </View>
-
-                <AppText style={styles.communityVoiceText}>
-                  「{voice.text}」
-                </AppText>
-
-                <View style={styles.likeRow}>
-                  <Ionicons
-                    name="heart"
-                    size={20}
-                    color="#E58F91"
-                  />
-
-                  <AppText style={styles.likeNumber}>
-                    {voice.likes}
-                  </AppText>
-                </View>
-              </View>
-            ))}
           </ScrollView>
         </View>
       </ScrollView>
@@ -599,7 +772,7 @@ export default function ConnectionsScreen() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#F7F0DE',
+    backgroundColor: '#F6F6F6',
   },
 
   paperLine: {
@@ -607,7 +780,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     height: 1,
-    backgroundColor: 'rgba(117, 163, 177, 0.14)',
+    backgroundColor: 'rgba(174, 203, 226, 0.52)',
   },
 
   marginLine: {
@@ -616,61 +789,105 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 44,
     width: 1,
-    backgroundColor: 'rgba(220, 126, 126, 0.30)',
+    backgroundColor: 'rgba(243, 196, 197, 0.80)',
+  },
+
+  topCard: {
+    position: 'relative',
+    marginTop: 16,
+    marginHorizontal: 24,
+    marginBottom: 10,
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    borderRadius: 16,
+    backgroundColor: paperColors.base,
+    ...shadows.paper,
+  },
+
+  topTape: {
+    position: 'absolute',
+    zIndex: 2,
+    top: -11,
+    left: '38%',
+    width: 82,
+    height: 22,
+    backgroundColor: paperColors.tape,
+    transform: [{ rotate: '-1deg' }],
   },
 
   header: {
-    paddingHorizontal: 28,
-    paddingTop: 8,
-    paddingBottom: 14,
-
+    paddingHorizontal: 18,
+    paddingTop: 24,
+    paddingBottom: 17,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: 12,
+  },
+
+  headerCopy: {
+    flex: 1,
+  },
+
+  refreshButton: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    backgroundColor: paperColors.salmon,
+    borderRadius: 10,
   },
 
   title: {
     fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 29,
+    color: paperColors.ink,
+    fontSize: 32,
+    lineHeight: 39,
+  },
+
+  titleUnderline: {
+    width: 88,
+    height: 5,
+    marginTop: 2,
+    marginBottom: 7,
+    borderRadius: 3,
+    backgroundColor: paperColors.ruleBlue,
+    transform: [{ rotate: '-1deg' }],
   },
 
   subtitle: {
-    marginTop: 3,
     fontFamily: fontFamilyName,
-    color: '#6B716C',
-    fontSize: 13,
-  },
-
-  headerDoodle: {
-    width: 45,
-    height: 45,
-    borderRadius: 23,
-
-    alignItems: 'center',
-    justifyContent: 'center',
-
-    backgroundColor: '#F3D6CF',
-    transform: [{ rotate: '4deg' }],
+    color: '#55585B',
+    fontSize: 14,
+    lineHeight: 20,
   },
 
   modeTabs: {
-    height: 55,
+    height: 59,
     flexDirection: 'row',
-
-    backgroundColor: '#FFFFFF',
-
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
-    borderColor: '#E7DED1',
+    overflow: 'hidden',
+    backgroundColor: paperColors.base,
+    borderTopWidth: 2,
+    borderTopColor: paperColors.ink,
+    borderBottomLeftRadius: 14,
+    borderBottomRightRadius: 14,
   },
 
   modeButton: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-
     position: 'relative',
+  },
+
+  modeButtonActive: {
+    backgroundColor: paperColors.noteBlue,
+  },
+
+  modeButtonDivider: {
+    borderLeftWidth: 2,
+    borderLeftColor: paperColors.ink,
   },
 
   communityLabelRow: {
@@ -681,31 +898,31 @@ const styles = StyleSheet.create({
 
   modeText: {
     fontFamily: fontFamilyName,
-    color: '#777B77',
-    fontSize: 15,
+    color: '#666A67',
+    fontSize: 16,
   },
 
   modeTextActive: {
     fontFamily: fontFamilyName,
-    color: '#30463E',
+    color: paperColors.ink,
   },
 
   marker: {
     position: 'absolute',
-    bottom: 5,
-    width: 105,
-    height: 6,
-    opacity: 0.65,
+    bottom: 4,
+    width: 112,
+    height: 5,
+    opacity: 0.9,
     borderRadius: 5,
     transform: [{ rotate: '-1deg' }],
   },
 
   personalMarker: {
-    backgroundColor: '#8FC7DE',
+    backgroundColor: paperColors.ruleBlue,
   },
 
   communityMarker: {
-    backgroundColor: '#F1A7A5',
+    backgroundColor: paperColors.ruleBlue,
   },
 
   page: {
@@ -718,50 +935,6 @@ const styles = StyleSheet.create({
 
     // 下タブに隠れないようにする
     paddingBottom: 120,
-  },
-
-  personalIntro: {
-    marginHorizontal: 8,
-    marginBottom: 20,
-
-    paddingHorizontal: 20,
-    paddingVertical: 16,
-
-    backgroundColor: '#FFFDF7',
-
-    borderWidth: 1,
-    borderColor: '#D4C7B2',
-
-    transform: [{ rotate: '-0.5deg' }],
-  },
-
-  introTape: {
-    position: 'absolute',
-    top: -8,
-    left: 18,
-
-    width: 65,
-    height: 18,
-
-    backgroundColor: '#B5D8E6',
-    opacity: 0.75,
-
-    transform: [{ rotate: '-5deg' }],
-  },
-
-  introTitle: {
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 18,
-  },
-
-  introText: {
-    marginTop: 7,
-
-    fontFamily: fontFamilyName,
-    color: '#687169',
-    fontSize: 13,
-    lineHeight: 20,
   },
 
   stateCard: {
@@ -777,10 +950,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 10,
 
-    backgroundColor: '#FFFDF7',
+    backgroundColor: '#FFFDF8',
 
-    borderWidth: 1,
-    borderColor: '#D4C7B2',
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    ...shadows.paper,
   },
 
   stateTitle: {
@@ -806,10 +980,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     paddingVertical: 12,
 
-    backgroundColor: '#B9DAE8',
+    backgroundColor: paperColors.salmon,
 
-    borderWidth: 1,
-    borderColor: '#7FB4C9',
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    ...shadows.paper,
   },
 
   stateButtonText: {
@@ -818,206 +993,187 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
 
-  commonPoints: {
-    marginTop: 12,
+  cassetteTouchable: {
+    marginBottom: CASSETTE_MARGIN_BOTTOM,
+    marginHorizontal: -CASSETTE_HORIZONTAL_BLEED,
   },
 
-  commonPointsText: {
-    marginTop: 5,
-
-    fontFamily: fontFamilyName,
-    color: '#59645D',
-    fontSize: 13,
-    lineHeight: 19,
-  },
-
-  personCard: {
-    marginBottom: 18,
-
-    padding: 18,
-
+  thanksSection: {
+    marginTop: 28,
+    paddingHorizontal: 18,
+    paddingVertical: 20,
     backgroundColor: '#FFFDF7',
-
     borderWidth: 1,
-    borderColor: '#CDBFA8',
-
-    shadowColor: '#665C4F',
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
-    shadowOffset: {
-      width: 1,
-      height: 2,
-    },
-
-    elevation: 1,
+    borderColor: '#D4C7B2',
   },
 
-  cardRotateLeft: {
-    transform: [{ rotate: '-0.25deg' }],
+  deliverySection: {
+    marginTop: 28,
+    paddingHorizontal: 18,
+    paddingVertical: 20,
+    backgroundColor: '#FFFDF7',
+    borderWidth: 1,
+    borderColor: '#A8BC91',
   },
 
-  cardRotateRight: {
-    transform: [{ rotate: '0.25deg' }],
+  deliveryList: {
+    marginTop: 12,
+    gap: 9,
   },
 
-  cardTape: {
-    position: 'absolute',
-    top: -9,
-    right: 22,
-
-    width: 55,
-    height: 18,
-
-    backgroundColor: '#F3B9AF',
-    opacity: 0.68,
-
-    transform: [{ rotate: '5deg' }],
-  },
-
-  personHeader: {
+  deliveryRow: {
+    minHeight: 38,
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 9,
+    paddingHorizontal: 11,
+    backgroundColor: '#F2F5E9',
   },
 
-  avatar: {
-    width: 49,
-    height: 49,
-    borderRadius: 25,
+  deliveryText: {
+    flex: 1,
+    fontFamily: fontFamilyName,
+    color: '#405348',
+    fontSize: 13,
+  },
+
+  thanksHeading: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+
+  thanksTitle: {
+    fontFamily: fontFamilyName,
+    color: '#30463E',
+    fontSize: 17,
+  },
+
+  thanksCount: {
+    fontFamily: fontFamilyName,
+    color: '#6B716C',
+    fontSize: 12,
+  },
+
+  thanksDescription: {
+    marginTop: 5,
+    fontFamily: fontFamilyName,
+    color: '#6B716C',
+    fontSize: 12,
+  },
+
+  thanksError: {
+    marginTop: 12,
+    fontFamily: fontFamilyName,
+    color: '#A65353',
+    fontSize: 12,
+  },
+
+  thanksLoader: {
+    marginTop: 20,
+  },
+
+  thanksEmpty: {
+    marginTop: 18,
+    fontFamily: fontFamilyName,
+    color: '#777B77',
+    fontSize: 13,
+  },
+
+  thanksList: {
+    marginTop: 10,
+  },
+
+  cassette: {
+    position: 'relative',
+
+    width: '100%',
+    aspectRatio: 1080 / 800,
+
+    overflow: 'hidden',
+  },
+
+  // ラベル(白い部分)は画像内で概ね left 28.4% / top 26.1% / width 43.2% / height 33.6%
+  // ラベル(白い部分)のうち、内側の帯より上の領域に名前を表示
+  cassetteNameOverlay: {
+    position: 'absolute',
+    top: '26.1%',
+    left: '28.4%',
+
+    width: '43.2%',
+    height: '24.4%',
 
     alignItems: 'center',
     justifyContent: 'center',
-
-    backgroundColor: '#DDE8CB',
-
-    borderWidth: 1,
-    borderColor: '#AEB99D',
   },
 
-  avatarText: {
+  cassetteName: {
     fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 19,
+    color: '#2E2E2E',
+    fontSize: 22,
   },
 
-  personInfo: {
-    marginLeft: 12,
-  },
+  // ラベル下部にある帯にちょうど収まる位置に属性を表示
+  cassetteAttributeOverlay: {
+    position: 'absolute',
+    top: '50.6%',
+    left: '28.4%',
 
-  personName: {
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 18,
-  },
+    width: '43.2%',
+    height: '9.1%',
 
-  personMeta: {
-    marginTop: 4,
-
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    justifyContent: 'center',
   },
 
-  personType: {
+  cassetteAttributeValue: {
     fontFamily: fontFamilyName,
-    color: '#717770',
-    fontSize: 12,
+    color: '#2E2E2E',
+    fontSize: 13,
+    textAlign: 'center',
   },
 
-  dot: {
-    width: 3,
-    height: 3,
+  // 属性の文字の後ろに敷く、薄いピンクのセロハンテープ風の帯
+  cassetteAttributeTape: {
+    position: 'absolute',
+    left: '8%',
+    right: '8%',
+    top: '18%',
+    bottom: '18%',
+    backgroundColor: 'rgba(243, 196, 197, 0.5)',
     borderRadius: 2,
-    backgroundColor: '#969A95',
   },
 
-  wakeTime: {
+  // 下部中央の枠(持ち手部分)に希望する声のスタイルを表示
+  cassetteVoiceStyleOverlay: {
+    position: 'absolute',
+    top: '67.25%',
+    left: '24.35%',
+
+    width: '51.3%',
+    height: '18.6%',
+
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+
+  cassetteVoiceStyleValue: {
     fontFamily: fontFamilyName,
-    color: '#59645D',
-    fontSize: 12,
+    color: '#2E2E2E',
+    fontSize: 16,
+    textAlign: 'center',
   },
 
-  tomorrowNote: {
-    marginTop: 15,
-
-    padding: 13,
-
-    backgroundColor: '#FAF1D5',
-
-    borderLeftWidth: 3,
-    borderLeftColor: '#E5C978',
-  },
-
-  noteLabel: {
-    fontFamily: fontFamilyName,
-    color: '#887548',
-    fontSize: 11,
-  },
-
-  noteText: {
-    marginTop: 5,
-
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 15,
-    lineHeight: 22,
-  },
-
-  personalVoiceButton: {
-    marginTop: 15,
-
-    minHeight: 64,
-
-    paddingHorizontal: 15,
-
+  curvedLabelRow: {
     flexDirection: 'row',
     alignItems: 'center',
-
-    backgroundColor: '#B9DAE8',
-
-    borderWidth: 1,
-    borderColor: '#7FB4C9',
-  },
-
-  voiceButtonCopy: {
-    flex: 1,
-    marginLeft: 10,
-  },
-
-  voiceButtonText: {
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 15,
-  },
-
-  voiceButtonSubtext: {
-    marginTop: 2,
-
-    fontFamily: fontFamilyName,
-    color: '#68736D',
-    fontSize: 10,
+    justifyContent: 'center',
   },
 
   pressed: {
     opacity: 0.68,
-  },
-
-  bottomMessage: {
-    marginTop: 4,
-
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-
-    gap: 8,
-  },
-
-  bottomMessageText: {
-    textAlign: 'center',
-
-    fontFamily: fontFamilyName,
-    color: '#767A76',
-    fontSize: 12,
-    lineHeight: 19,
   },
 
   communityHero: {
@@ -1027,10 +1183,11 @@ const styles = StyleSheet.create({
 
     alignItems: 'center',
 
-    backgroundColor: '#FFFDF7',
+    backgroundColor: '#FFFDF8',
 
-    borderWidth: 1,
-    borderColor: '#CDBFA8',
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    ...shadows.paper,
   },
 
   communityTape: {
@@ -1040,8 +1197,7 @@ const styles = StyleSheet.create({
     width: 75,
     height: 20,
 
-    backgroundColor: '#F0B4B2',
-    opacity: 0.72,
+    backgroundColor: paperColors.tape,
 
     transform: [{ rotate: '-3deg' }],
   },
@@ -1077,10 +1233,11 @@ const styles = StyleSheet.create({
 
     gap: 10,
 
-    backgroundColor: '#F1C6C3',
+    backgroundColor: paperColors.salmon,
 
-    borderWidth: 1,
-    borderColor: '#D99B98',
+    borderWidth: 2,
+    borderColor: paperColors.ink,
+    ...shadows.paper,
   },
 
   communityRecordText: {
@@ -1102,11 +1259,11 @@ const styles = StyleSheet.create({
 
     gap: 7,
 
-    backgroundColor: '#FFF8F3',
+    backgroundColor: '#FFFDF8',
 
     borderWidth: 1,
     borderStyle: 'dashed',
-    borderColor: '#E4AAA3',
+    borderColor: paperColors.ink,
   },
 
   communityHintText: {
@@ -1118,144 +1275,64 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
 
-  communitySectionHeading: {
-    alignSelf: 'flex-start',
+  voiceOptionsPanel: {
+    marginTop: 12,
 
-    marginTop: 25,
-    marginBottom: 12,
-    marginLeft: 4,
+    width: '100%',
+    gap: 8,
   },
 
-  communitySectionTitle: {
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 19,
-  },
+  voiceOptionButton: {
+    minHeight: 62,
 
-  pinkUnderline: {
-    width: 90,
-    height: 5,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
 
-    marginTop: -2,
-
-    backgroundColor: '#F0AAA5',
-    opacity: 0.65,
-
-    transform: [{ rotate: '-2deg' }],
-  },
-
-  communityCard: {
-    marginBottom: 15,
-
-    padding: 16,
-
-    backgroundColor: '#FFFDF7',
-
-    borderWidth: 1,
-    borderColor: '#D0C2AE',
-  },
-
-  communityUserRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+
+    backgroundColor: paperColors.paleYellow,
+
+    borderWidth: 1,
+    borderColor: paperColors.ruleBlue,
   },
 
-  smallAvatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+  voiceOptionText: {
+    fontFamily: fontFamilyName,
+    color: '#30463E',
+    fontSize: 14,
+  },
 
+  voiceOptionCopy: {
+    flex: 1,
+    gap: 2,
+  },
+
+  voiceOptionDescription: {
+    fontFamily: fontFamilyName,
+    color: '#6D736E',
+    fontSize: 11,
+    lineHeight: 15,
+  },
+
+  communityHistoryButton: {
+    marginTop: 15,
+    marginHorizontal: 9,
+    minHeight: 48,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-
-    backgroundColor: '#DDE8CB',
+    gap: 8,
+    backgroundColor: '#FFFDF8',
+    borderWidth: 1,
+    borderColor: paperColors.ink,
   },
 
-  smallAvatarText: {
+  communityHistoryText: {
     fontFamily: fontFamilyName,
     color: '#30463E',
     fontSize: 13,
-  },
-
-  communityName: {
-    marginLeft: 9,
-
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 14,
-  },
-
-  communityVoicePaper: {
-    marginTop: 12,
-
-    minHeight: 61,
-
-    flexDirection: 'row',
-    alignItems: 'center',
-
-    paddingHorizontal: 11,
-
-    backgroundColor: '#F5EFE1',
-  },
-
-  playButton: {
-    width: 39,
-    height: 39,
-    borderRadius: 20,
-
-    alignItems: 'center',
-    justifyContent: 'center',
-
-    backgroundColor: '#B9DAE8',
-  },
-
-  fakeWave: {
-    flex: 1,
-
-    height: 42,
-
-    marginHorizontal: 12,
-
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-  },
-
-  waveLine: {
-    width: 3,
-    borderRadius: 2,
-
-    backgroundColor: '#7597A2',
-  },
-
-  voiceDuration: {
-    fontFamily: fontFamilyName,
-    color: '#66726C',
-    fontSize: 11,
-  },
-
-  communityVoiceText: {
-    marginTop: 10,
-
-    fontFamily: fontFamilyName,
-    color: '#30463E',
-    fontSize: 14,
-  },
-
-  likeRow: {
-    alignSelf: 'flex-end',
-
-    marginTop: 8,
-
-    flexDirection: 'row',
-    alignItems: 'center',
-
-    gap: 4,
-  },
-
-  likeNumber: {
-    fontFamily: fontFamilyName,
-    color: '#9A6D6D',
-    fontSize: 12,
   },
 });

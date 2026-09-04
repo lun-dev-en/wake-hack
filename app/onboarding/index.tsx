@@ -2,10 +2,11 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AppText } from '@/components/common/app-text';
+import { NotebookWallpaper } from '@/components/common/notebook-wallpaper';
 import { OnboardingScene } from '@/components/onboarding/onboarding-scene';
 import { onboardingPages } from '@/data/onboarding-pages';
 import { useTapLock } from '@/hooks/use-tap-lock';
@@ -37,15 +38,13 @@ export default function OnboardingScreen() {
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="dark" />
 
-      <View pointerEvents="none" style={styles.paperLines}>
-        {Array.from({ length: 30 }, (_, index) => (
-          <View key={index} style={styles.paperLine} />
-        ))}
-      </View>
+      <NotebookWallpaper />
 
-      <View pointerEvents="none" style={styles.marginLine} />
-
-      <View style={styles.content}>
+      <ScrollView
+        bounces={false}
+        contentContainerStyle={styles.content}
+        contentInsetAdjustmentBehavior="automatic"
+        showsVerticalScrollIndicator={false}>
         {pageIndex > 0 && (
           <Pressable
             accessibilityLabel="前のページに戻る"
@@ -60,8 +59,6 @@ export default function OnboardingScreen() {
             <AppText style={styles.backButtonText}>戻る</AppText>
           </Pressable>
         )}
-
-      
 
         <OnboardingScene scene={page.scene} />
 
@@ -105,7 +102,7 @@ export default function OnboardingScreen() {
             <Ionicons name="arrow-forward" size={22} color="#30463E" />
           </Pressable>
         </View>
-      </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -113,7 +110,7 @@ export default function OnboardingScreen() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#F7F0DE',
+    backgroundColor: '#F6F6F6',
   },
 
   paperLines: {
@@ -133,11 +130,11 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 43,
     width: 1,
-    backgroundColor: 'rgba(198, 95, 76, 0.28)',
+    backgroundColor: 'rgba(243, 196, 197, 0.80)',
   },
 
   content: {
-    flex: 1,
+    flexGrow: 1,
     paddingHorizontal: 28,
     paddingTop: 20,
     paddingBottom: 20,
@@ -161,7 +158,7 @@ const styles = StyleSheet.create({
     left: 10,
     right: 10,
     height: 14,
-    backgroundColor: 'rgba(244, 210, 91, 0.42)',
+    backgroundColor: 'rgba(174, 203, 226, 0.82)',
     transform: [{ rotate: '-1deg' }],
   },
 
@@ -201,17 +198,17 @@ const styles = StyleSheet.create({
   },
 
   dotBlue: {
-    backgroundColor: '#89B5CC',
+    backgroundColor: '#AECBE2',
     borderColor: '#567C91',
   },
 
   dotPink: {
-    backgroundColor: '#F2B5AA',
+    backgroundColor: '#F3C4C5',
     borderColor: '#B96F61',
   },
 
   dotYellow: {
-    backgroundColor: '#F1D77A',
+    backgroundColor: '#FFF3C4',
     borderColor: '#C49A42',
   },
 
@@ -245,7 +242,7 @@ const styles = StyleSheet.create({
     minHeight: 58,
     marginHorizontal: 34,
     paddingHorizontal: 26,
-    backgroundColor: '#9EC6DD',
+    backgroundColor: '#F3C4C5',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

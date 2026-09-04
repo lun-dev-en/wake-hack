@@ -1,5 +1,6 @@
 import {
   getRecordingPermissionsAsync,
+  IOSOutputFormat,
   RecordingPresets,
   requestRecordingPermissionsAsync,
   setAudioModeAsync,
@@ -15,8 +16,26 @@ import { prototypeConfig } from '@/constants/config';
 
 const recordingOptions = {
   ...RecordingPresets.HIGH_QUALITY,
+  // Record an AlarmKit-compatible PCM WAV on iOS. Expo's AAC recorder omits a
+  // channel layout on these devices, which makes AVFoundation reject the file
+  // when preparing a custom alarm sound.
+  numberOfChannels: 1,
+  ios: {
+    ...RecordingPresets.HIGH_QUALITY.ios,
+    extension: '.wav',
+    outputFormat: IOSOutputFormat.LINEARPCM,
+    linearPCMBitDepth: 16,
+    linearPCMIsBigEndian: false,
+    linearPCMIsFloat: false,
+  },
   isMeteringEnabled: true,
 };
+
+function waitForAudioSource(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 120);
+  });
+}
 
 export type MicrophonePermissionState = 'checking' | 'granted' | 'denied';
 
@@ -63,10 +82,13 @@ export function useVoiceRecorder() {
     if (!recording?.uri) return;
 
     try {
-      if (player.playing) {
-        player.pause();
-      }
+      // Pause unconditionally rather than trusting `player.playing`: that flag comes from
+      // a polled status hook and can lag the native player by up to its update interval,
+      // so a still-playing previous take could otherwise keep running into the new source
+      // and make `replace` appear to auto-resume playback.
+      player.pause();
       player.replace({ uri: recording.uri });
+      player.pause();
     } catch {
       setError('録音した声の再生を準備できませんでした。');
     }
@@ -197,8 +219,10 @@ export function useVoiceRecorder() {
       setRecording(null);
       latestRecordingDurationMs.current = 0;
       recordingStartedAt.current = null;
-      if (player.playing) {
+      try {
         player.pause();
+      } catch {
+        // Starting a new recording remains available even if the player has no source yet.
       }
       await setAudioModeAsync({
         allowsRecording: true,
@@ -208,7 +232,7 @@ export function useVoiceRecorder() {
       await recorder.prepareToRecordAsync();
       hasActiveRecording.current = true;
       recordingStartedAt.current = Date.now();
-      recorder.record({ forDuration: prototypeConfig.recordingMaxMs / 1_000 });
+      recorder.record();
       autoStopTimer.current = setTimeout(() => {
         void finishRecording();
       }, prototypeConfig.recordingMaxMs + 100);
@@ -230,6 +254,9 @@ export function useVoiceRecorder() {
 
     try {
       if (!player.isLoaded) {
+        player.replace({ uri: recording.uri });
+      }
+      if (!recording.uri) {
         setError('再生の準備中です。少し待ってからお試しください。');
         return;
       }
@@ -238,6 +265,8 @@ export function useVoiceRecorder() {
         player.pause();
         return;
       }
+      player.replace({ uri: recording.uri });
+      await waitForAudioSource();
       if (
         playerStatus.didJustFinish ||
         playerStatus.currentTime >= Math.max(0, playerStatus.duration - 0.05)
@@ -252,9 +281,7 @@ export function useVoiceRecorder() {
 
   const resetRecording = useCallback(() => {
     try {
-      if (player.playing) {
-        player.pause();
-      }
+      player.pause();
     } catch {
       // Reset remains available even if the native player has already stopped.
     }
